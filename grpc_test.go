@@ -5,10 +5,12 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
@@ -72,4 +74,12 @@ func TestStartAndGracefulStop(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	t.Log("Stop waited for the in-flight call to complete")
+}
+
+func TestInvalidMinThreads(t *testing.T) {
+	g := &Grpc{}
+	err := g.UnmarshalCaddyfile(caddyfile.NewTestDispenser("grpc {\n min_threads nope\n}"))
+	if err == nil || !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("expected error naming the invalid value, got %v", err)
+	}
 }

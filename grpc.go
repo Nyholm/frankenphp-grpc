@@ -147,7 +147,7 @@ func (g *Grpc) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 				t, err := strconv.Atoi(d.Val())
 				if err != nil {
-					return nil
+					return d.Errf("invalid min_threads value %q", d.Val())
 				}
 				g.NumThreads = t
 			default:
