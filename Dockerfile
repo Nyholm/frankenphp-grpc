@@ -1,6 +1,6 @@
 FROM dunglas/frankenphp:1.14.1-builder AS builder
-COPY --from=caddy:builder /usr/bin/xcaddy /usr/bin/xcaddy
-COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+COPY --from=caddy:2.11.9-builder /usr/bin/xcaddy /usr/bin/xcaddy
+COPY --from=composer:2.11.4 /usr/bin/composer /usr/bin/composer
 
 WORKDIR /src
 COPY . .
