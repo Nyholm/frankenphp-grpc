@@ -23,6 +23,16 @@ $handler = static function (array $request) use (&$calls): array {
     if ($message->getTitle() === 'bad response') {
         return ['body' => false];
     }
+    if ($message->getTitle() === 'bad code') {
+        return ['error' => ['code' => 17, 'message' => 'invalid code']];
+    }
+    if ($message->getTitle() === 'bad status') {
+        $status = new Status(['code' => 3, 'message' => 'different']);
+        return ['error' => ['code' => 3, 'message' => 'expected', 'status_bin' => $status->serializeToString()]];
+    }
+    if ($message->getTitle() === 'bad error') {
+        return ['error' => 'not an array'];
+    }
     if ($message->getTitle() === '') {
         $detail = new BadRequest(['field_violations' => [new FieldViolation([
             'field' => 'title', 'description' => 'required',

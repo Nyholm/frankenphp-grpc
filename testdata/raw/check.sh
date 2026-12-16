@@ -6,6 +6,7 @@ network="frankenphp-grpc-check-$$"
 raw="$network-raw"
 greeter="$network-greeter"
 tmp=$(mktemp -d)
+mkdir "$tmp/cases"
 network_created=false
 raw_created=false
 greeter_created=false
@@ -25,8 +26,20 @@ raw_created=true
 docker run -d --name "$greeter" --network "$network" --entrypoint /usr/local/bin/greeter frankenphp-grpc-spike:check run --config /app/testdata/Caddyfile --adapter caddyfile >/dev/null
 greeter_created=true
 
+deadline=$(($(date +%s) + 60))
+for container in "$raw" "$greeter"; do
+    until docker exec "$container" php -r 'exit(@fsockopen("127.0.0.1", 50051) ? 0 : 1);'; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo "server $container did not become ready" >&2
+            docker logs "$container" >&2
+            exit 1
+        fi
+        sleep 1
+    done
+done
+
 grpcurl() {
-    docker run --rm --network "$network" -v "$root/testdata/raw:/protos:ro" fullstorydev/grpcurl "$@"
+    docker run --rm --network "$network" -v "$root/testdata/raw:/protos:ro" -v "$tmp/cases:/cases:ro" fullstorydev/grpcurl "$@"
 }
 
 grpcurl -plaintext -d '{"name":"World"}' "$greeter:50051" helloworld.Greeter/SayHello | grep -q 'Hello, World'
@@ -61,6 +74,20 @@ if grpcurl -plaintext -import-path /protos -proto /protos/spike.proto \
     -d '{"title":"bad response"}' "$raw:50051" spike.Echo/Call > "$tmp/error" 2>&1; then exit 1; fi
 grep -q 'Code: Internal' "$tmp/error"
 grep -q 'Message: invalid PHP response' "$tmp/error"
+cat > "$tmp/cases/unknown.proto" <<'EOF'
+syntax = "proto3";
+package unknown;
+service Echo { rpc Call (Message) returns (Message); }
+message Message { bytes title = 1; }
+EOF
+if grpcurl -plaintext -import-path /cases -proto /cases/unknown.proto \
+    -d '{"title":"/w=="}' "$raw:50051" unknown.Echo/Call > "$tmp/error" 2>&1; then exit 1; fi
+grep -q 'Code: Unimplemented' "$tmp/error" || { cat "$tmp/error" >&2; exit 1; }
+for title in 'bad code' 'bad status' 'bad error'; do
+    if grpcurl -plaintext -import-path /protos -proto /protos/spike.proto \
+        -d "{\"title\":\"$title\"}" "$raw:50051" spike.Echo/Call > "$tmp/error" 2>&1; then exit 1; fi
+    grep -q 'Code: Internal' "$tmp/error"
+done
 docker logs "$raw" > "$tmp/log" 2>&1
 grep -q 'spike exception' "$tmp/log"
-echo 'Greeter, binary round trip, metadata, status details and exception recovery passed'
+echo 'Greeter, binary round trip, metadata, status details, exception recovery, unknown method and invalid envelopes passed'
