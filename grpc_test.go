@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime/pprof"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -209,6 +211,161 @@ func TestHandleRequestBound(t *testing.T) {
 	}
 }
 
+type queuedWorkers struct{ finished chan struct{} }
+
+func (f queuedWorkers) SendRequest(http.ResponseWriter, *http.Request) error { return nil }
+func (f queuedWorkers) SendMessage(ctx context.Context, _ any, _ http.ResponseWriter) (any, error) {
+	<-ctx.Done()
+	close(f.finished)
+	return nil, nil
+}
+func (f queuedWorkers) NumThreads() int { return 1 }
+
+func TestHandleRequestQueuedCancellation(t *testing.T) {
+	original, duration := w, maxCallDuration
+	t.Cleanup(func() { w, maxCallDuration = original, duration })
+	maxCallDuration = 0
+	for _, tc := range []struct {
+		name    string
+		context func() (context.Context, context.CancelFunc)
+		code    codes.Code
+	}{
+		{"cancel", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, cancel
+		}, codes.Canceled},
+		{"deadline", func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}, codes.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 50; i++ {
+				worker := queuedWorkers{make(chan struct{})}
+				w = worker
+				ctx, cancel := tc.context()
+				_, err := HandleRequest(ctx, nil)
+				cancel()
+				if status.Code(err) != tc.code {
+					t.Fatalf("iteration %d: got %v, want %v", i, err, tc.code)
+				}
+				select {
+				case <-worker.finished:
+				case <-time.After(2 * time.Second):
+					t.Fatal("queued worker did not return")
+				}
+			}
+		})
+	}
+}
+
+type cancelOnErrContext struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelOnErrContext) Err() error {
+	c.cancel()
+	return c.Context.Err()
+}
+
+func TestHandleRequestErrorPrecedence(t *testing.T) {
+	original, duration := w, maxCallDuration
+	t.Cleanup(func() { w, maxCallDuration = original, duration })
+	maxCallDuration = 0
+	applicationError := status.Error(codes.InvalidArgument, "application error")
+	for _, tc := range []struct {
+		name string
+		err  error
+		code codes.Code
+	}{
+		{"application", applicationError, codes.InvalidArgument},
+		{"nil reply", nil, codes.Canceled},
+		{"context canceled", fmt.Errorf("wrapped: %w", context.Canceled), codes.Canceled},
+		{"context deadline", fmt.Errorf("wrapped: %w", context.DeadlineExceeded), codes.Canceled},
+		{"queue timeout", fmt.Errorf("wrapped: %w", frankenphp.ErrMaxWaitTimeExceeded), codes.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w = failingWorkers{tc.err}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			_, err := HandleRequest(cancelOnErrContext{ctx, cancel}, nil)
+			if status.Code(err) != tc.code {
+				t.Fatalf("got %v, want %v", err, tc.code)
+			}
+		})
+	}
+}
+
+func TestAbandonedWorkerGoroutineExits(t *testing.T) {
+	original, duration := w, maxCallDuration
+	t.Cleanup(func() { w, maxCallDuration = original, duration })
+	worker := blockingWorkers{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	w, maxCallDuration = worker, 100*time.Millisecond
+	call := make(chan error, 1)
+	go func() { _, err := HandleRequest(context.Background(), nil); call <- err }()
+	<-worker.started
+	if err := <-call; status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("got %v, want DeadlineExceeded", err)
+	}
+	stacks := func() string {
+		var out bytes.Buffer
+		_ = pprof.Lookup("goroutine").WriteTo(&out, 2)
+		return out.String()
+	}
+	if !strings.Contains(stacks(), "HandleRequest.func1") {
+		t.Fatal("worker goroutine not found before release")
+	}
+	close(worker.release)
+	deadline := time.Now().Add(2 * time.Second)
+	for strings.Contains(stacks(), "HandleRequest.func1") {
+		if time.Now().After(deadline) {
+			t.Fatal("worker goroutine remained blocked after release")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type testTransportStream struct{}
+
+func (testTransportStream) Method() string               { return "/test.Service/Call" }
+func (testTransportStream) SetHeader(metadata.MD) error  { return nil }
+func (testTransportStream) SendHeader(metadata.MD) error { return nil }
+func (testTransportStream) SetTrailer(metadata.MD) error { return nil }
+
+func TestAbandonedCallWarning(t *testing.T) {
+	original, duration, logger := w, maxCallDuration, callLogger
+	t.Cleanup(func() { w, maxCallDuration, callLogger = original, duration, logger })
+	for _, tc := range []struct {
+		name     string
+		duration time.Duration
+		cancel   bool
+		code     codes.Code
+	}{{"deadline", 100 * time.Millisecond, false, codes.DeadlineExceeded}, {"cancel", 0, true, codes.Canceled}} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := blockingWorkers{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+			w, maxCallDuration = worker, tc.duration
+			var logs bytes.Buffer
+			callLogger = slog.New(slog.NewTextHandler(&logs, nil))
+			base := grpc.NewContextWithServerTransportStream(context.Background(), testTransportStream{})
+			ctx, cancel := context.WithCancel(base)
+			defer cancel()
+			call := make(chan error, 1)
+			go func() { _, err := HandleRequest(ctx, "secret request body"); call <- err }()
+			<-worker.started
+			if tc.cancel {
+				cancel()
+			}
+			err := <-call
+			close(worker.release)
+			<-worker.finished
+			if status.Code(err) != tc.code || !strings.Contains(logs.String(), "WARN") || !strings.Contains(logs.String(), "/test.Service/Call") || strings.Contains(logs.String(), "secret request body") {
+				t.Fatalf("error = %v, logs = %q", err, logs.String())
+			}
+		})
+	}
+}
+
 func TestRawCodecInvalidType(t *testing.T) {
 	codec := rawCodec{}
 	for _, value := range []any{"bad", (*[]byte)(nil)} {
@@ -286,5 +443,15 @@ func TestRawWorkerError(t *testing.T) {
 				t.Fatalf("code = %v, logs = %q", status.Code(err), logs.String())
 			}
 		})
+	}
+}
+
+func TestRawNilWorkerResponse(t *testing.T) {
+	original := w
+	t.Cleanup(func() { w = original })
+	w = failingWorkers{}
+	g := &Grpc{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if err := g.handleRaw(nil, &requestStream{}); status.Code(err) != codes.Internal {
+		t.Fatalf("got %v, want Internal", err)
 	}
 }

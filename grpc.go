@@ -27,6 +27,7 @@ import (
 
 var w frankenphp.Workers
 var maxCallDuration time.Duration
+var callLogger *slog.Logger
 
 func init() {
 	caddy.RegisterModule(&Grpc{})
@@ -55,14 +56,21 @@ func HandleRequest(ctx context.Context, request any) (any, error) {
 		response, err := worker.SendMessage(ctx, request, nil)
 		done <- result{response, err}
 	}()
+	contextError := func() (any, error) {
+		if callLogger != nil {
+			method, _ := grpc.Method(ctx)
+			callLogger.LogAttrs(ctx, slog.LevelWarn, "PHP call abandoned", slog.String("method", method))
+		}
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 	select {
 	case result := <-done:
-		if result.err != nil && ctx.Err() != nil {
-			return nil, status.FromContextError(ctx.Err()).Err()
+		if ctx.Err() != nil && (result.err == nil && result.response == nil || errors.Is(result.err, context.Canceled) || errors.Is(result.err, context.DeadlineExceeded) || errors.Is(result.err, frankenphp.ErrMaxWaitTimeExceeded)) {
+			return contextError()
 		}
 		return result.response, result.err
 	case <-ctx.Done():
-		return nil, status.FromContextError(ctx.Err()).Err()
+		return contextError()
 	}
 }
 
@@ -92,6 +100,7 @@ func (g *Grpc) Provision(ctx caddy.Context) error {
 	}
 	maxCallDuration = time.Duration(g.MaxCallDuration)
 	g.logger = ctx.Slogger()
+	callLogger = g.logger
 	g.ctx = ctx
 
 	if g.Address == "" {
