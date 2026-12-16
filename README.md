@@ -202,9 +202,10 @@ The `raw` gRPC option sends unary calls to PHP without generated Go services:
 }
 ```
 
-The worker receives `method`, `metadata` and `body`. The method includes the leading slash. Metadata keys are lowercase and each value is a list of strings. The body is a binary protobuf string. Return `['body' => $bytes]` or `['error' => ['code' => $code, 'message' => $message]]`.
+The worker receives `method`, `metadata` and `body`. The method includes the leading slash. Metadata keys are lowercase and each value is a list of strings. The body is a binary protobuf string. Return `['body' => $bytes]` or `['error' => ['code' => $code, 'message' => $message]]`. The code must be 1..16, otherwise the call becomes Internal.
 The metadata map also includes `:authority`, `user-agent` and `grpc-previous-rpc-attempts` when present, and `-bin` values arrive as raw bytes.
 An error can include `status_bin` with raw serialized `google.rpc.Status` bytes, not base64, whose code and message must match the envelope or the call becomes Internal.
+The Go-side failure log carries the method name.
 Client cancellation or a `grpc-timeout` deadline does not abort a PHP call already dispatched to a worker, and nothing bounds its runtime in raw mode yet.
 
 Raw mode replaces the registered server factory. It does not support streaming or reflection. The caller must supply a proto or protoset. Configure transport security and authentication before exposing a service.

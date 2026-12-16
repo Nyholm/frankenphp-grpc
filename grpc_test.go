@@ -25,9 +25,17 @@ import (
 )
 
 func TestStartAndGracefulStop(t *testing.T) {
-	g := &Grpc{Address: "localhost:0", Raw: true, ctx: caddy.Context{Context: context.Background()}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	original := grpcServerFactory
+	t.Cleanup(func() { grpcServerFactory = original })
+	called := false
+	grpcServerFactory = func() *grpc.Server { called = true; return grpc.NewServer() }
+	var logs bytes.Buffer
+	g := &Grpc{Address: "localhost:0", Raw: true, ctx: caddy.Context{Context: context.Background()}, logger: slog.New(slog.NewTextHandler(&logs, nil))}
 	if err := g.Start(); err != nil {
 		t.Fatal(err)
+	}
+	if called || !strings.Contains(logs.String(), "WARN") || !strings.Contains(logs.String(), "raw mode ignores") {
+		t.Fatalf("factory called = %v, logs = %q", called, logs.String())
 	}
 	if g.srv == nil {
 		t.Fatal("Start did not retain the server")
@@ -80,14 +88,37 @@ func TestStartAndGracefulStop(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	if g.srv != nil {
+		t.Fatal("Stop did not clear the server")
+	}
 	t.Log("Stop waited for the in-flight call to complete")
 }
 
 func TestInvalidMinThreads(t *testing.T) {
-	g := &Grpc{}
-	err := g.UnmarshalCaddyfile(caddyfile.NewTestDispenser("grpc {\n min_threads nope\n}"))
-	if err == nil || !strings.Contains(err.Error(), "nope") {
-		t.Fatalf("expected error naming the invalid value, got %v", err)
+	for _, value := range []string{"nope", "0", "-1", "1"} {
+		t.Run(value, func(t *testing.T) {
+			g := &Grpc{}
+			err := g.UnmarshalCaddyfile(caddyfile.NewTestDispenser("grpc {\n min_threads " + value + "\n}"))
+			if value == "1" {
+				if err != nil || g.NumThreads != 1 {
+					t.Fatalf("expected 1 thread, got %d, %v", g.NumThreads, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), value) {
+				t.Fatalf("expected error naming the invalid value, got %v", err)
+			}
+		})
+	}
+}
+
+func TestRawCodecInvalidType(t *testing.T) {
+	codec := rawCodec{}
+	for _, value := range []any{"bad", (*[]byte)(nil)} {
+		if _, err := codec.Marshal(value); err == nil {
+			t.Fatalf("Marshal(%T) succeeded", value)
+		}
+		if err := codec.Unmarshal(nil, value); err == nil {
+			t.Fatalf("Unmarshal(%T) succeeded", value)
+		}
 	}
 }
 
@@ -101,16 +132,24 @@ func (f failingWorkers) NumThreads() int { return 0 }
 
 type requestStream struct {
 	grpc.ServerStream
-	received bool
+	received int
+	extra    bool
 }
 
 func (s *requestStream) Context() context.Context { return context.Background() }
 func (s *requestStream) RecvMsg(any) error {
-	if s.received {
+	if s.received > 0 && !s.extra || s.received > 1 {
 		return io.EOF
 	}
-	s.received = true
+	s.received++
 	return nil
+}
+
+func TestRawRejectsStreaming(t *testing.T) {
+	g := &Grpc{}
+	if err := g.handleRaw(nil, &requestStream{extra: true}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("got %v, want Unimplemented", err)
+	}
 }
 
 func TestRawWorkerError(t *testing.T) {
@@ -122,6 +161,7 @@ func TestRawWorkerError(t *testing.T) {
 		code codes.Code
 	}{
 		{"shutdown", fmt.Errorf("wrapped: %w", frankenphp.ErrNotRunning), codes.Unavailable},
+		{"max wait", fmt.Errorf("wrapped: %w", frankenphp.ErrMaxWaitTimeExceeded), codes.Unavailable},
 		{"other", errors.New("worker broke"), codes.Internal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

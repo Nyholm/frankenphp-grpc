@@ -39,7 +39,7 @@ for container in "$raw" "$greeter"; do
 done
 
 grpcurl() {
-    docker run --rm --network "$network" -v "$root/testdata/raw:/protos:ro" -v "$tmp/cases:/cases:ro" fullstorydev/grpcurl "$@"
+    docker run --rm --network "$network" -v "$root/testdata/raw:/protos:ro" -v "$tmp/cases:/cases:ro" fullstorydev/grpcurl:v1.9.3 "$@"
 }
 
 grpcurl -plaintext -d '{"name":"World"}' "$greeter:50051" helloworld.Greeter/SayHello | grep -q 'Hello, World'
@@ -90,4 +90,7 @@ for title in 'bad code' 'bad status' 'bad error'; do
 done
 docker logs "$raw" > "$tmp/log" 2>&1
 grep -q 'spike exception' "$tmp/log"
+grep -q 'invalid PHP response.*spike.Echo/Call.*bool' "$tmp/log"
+grep -q 'invalid PHP error.*spike.Echo/Call.*reason' "$tmp/log"
+grep -q 'invalid PHP status.*spike.Echo/Call.*reason' "$tmp/log"
 echo 'Greeter, binary round trip, metadata, status details, exception recovery, unknown method and invalid envelopes passed'

@@ -95,6 +95,9 @@ func (g *Grpc) Start() error {
 	ln := lnAny.(net.Listener)
 
 	if g.Raw {
+		if grpcServerFactory != nil {
+			g.logger.LogAttrs(g.ctx, slog.LevelWarn, "raw mode ignores the registered gRPC server factory")
+		}
 		g.srv = grpc.NewServer(grpc.ForceServerCodec(rawCodec{}), grpc.UnknownServiceHandler(g.handleRaw))
 	} else if grpcServerFactory == nil {
 		return fmt.Errorf("no gRPC server factory registered")
@@ -150,6 +153,9 @@ func (g *Grpc) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				if err != nil {
 					return d.Errf("invalid min_threads value %q", d.Val())
 				}
+				if t < 1 {
+					return d.Errf("min_threads must be at least 1, got %q", d.Val())
+				}
 				g.NumThreads = t
 			default:
 				return d.Errf(`unrecognized subdirective "%s"`, d.Val())
@@ -164,10 +170,18 @@ type rawCodec struct{}
 
 func (rawCodec) Name() string { return "proto" }
 func (rawCodec) Marshal(v any) ([]byte, error) {
-	return *v.(*[]byte), nil
+	data, ok := v.(*[]byte)
+	if !ok || data == nil {
+		return nil, fmt.Errorf("raw codec: expected non-nil *[]byte, got %T", v)
+	}
+	return *data, nil
 }
 func (rawCodec) Unmarshal(data []byte, v any) error {
-	*v.(*[]byte) = append([]byte(nil), data...)
+	value, ok := v.(*[]byte)
+	if !ok || value == nil {
+		return fmt.Errorf("raw codec: expected non-nil *[]byte, got %T", v)
+	}
+	*value = append([]byte(nil), data...)
 	return nil
 }
 
@@ -197,30 +211,34 @@ func (g *Grpc) handleRaw(_ any, stream grpc.ServerStream) error {
 		"method": method, "metadata": meta, "body": string(body),
 	})
 	if err != nil {
-		g.logger.LogAttrs(stream.Context(), slog.LevelError, "PHP worker failed", slog.Any("error", err))
-		if errors.Is(err, frankenphp.ErrNotRunning) {
+		g.logger.LogAttrs(stream.Context(), slog.LevelError, "PHP worker failed", slog.String("method", method), slog.Any("error", err))
+		if errors.Is(err, frankenphp.ErrNotRunning) || errors.Is(err, frankenphp.ErrMaxWaitTimeExceeded) {
 			return status.Error(codes.Unavailable, "PHP worker unavailable")
 		}
 		return status.Error(codes.Internal, "PHP worker failed")
 	}
 	result, ok := response.(frankenphp.AssociativeArray[any])
 	if !ok {
+		g.logger.LogAttrs(stream.Context(), slog.LevelError, "invalid PHP response", slog.String("method", method), slog.String("type", fmt.Sprintf("%T", response)))
 		return status.Error(codes.Internal, "invalid PHP response")
 	}
 	if rawError, found := result.Map["error"]; found {
 		failure, ok := rawError.(frankenphp.AssociativeArray[any])
 		if !ok {
+			g.logger.LogAttrs(stream.Context(), slog.LevelError, "invalid PHP error", slog.String("method", method), slog.String("reason", "error must be an array"), slog.String("type", fmt.Sprintf("%T", rawError)))
 			return status.Error(codes.Internal, "invalid PHP error")
 		}
 		code, codeOK := failure.Map["code"].(int64)
 		message, messageOK := failure.Map["message"].(string)
 		if !codeOK || !messageOK || code < 1 || code > 16 {
+			g.logger.LogAttrs(stream.Context(), slog.LevelError, "invalid PHP error", slog.String("method", method), slog.String("reason", "code must be an integer from 1 to 16 and message must be a string"))
 			return status.Error(codes.Internal, "invalid PHP error")
 		}
 		if rawStatus, found := failure.Map["status_bin"]; found {
 			encoded, ok := rawStatus.(string)
 			st := &statuspb.Status{}
 			if !ok || proto.Unmarshal([]byte(encoded), st) != nil || st.Code != int32(code) || st.Message != message {
+				g.logger.LogAttrs(stream.Context(), slog.LevelError, "invalid PHP status", slog.String("method", method), slog.String("reason", "status must be a valid serialized status matching code and message"))
 				return status.Error(codes.Internal, "invalid PHP status")
 			}
 			return status.FromProto(st).Err()
@@ -229,6 +247,7 @@ func (g *Grpc) handleRaw(_ any, stream grpc.ServerStream) error {
 	}
 	encoded, ok := result.Map["body"].(string)
 	if !ok {
+		g.logger.LogAttrs(stream.Context(), slog.LevelError, "invalid PHP response", slog.String("method", method), slog.String("reason", "body must be a string"), slog.String("type", fmt.Sprintf("%T", result.Map["body"])))
 		return status.Error(codes.Internal, "invalid PHP response")
 	}
 	body = []byte(encoded)
