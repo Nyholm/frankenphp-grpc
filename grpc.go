@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -94,7 +95,7 @@ func (g *Grpc) Start() error {
 	ln := lnAny.(net.Listener)
 
 	if g.Raw {
-		g.srv = grpc.NewServer(grpc.ForceServerCodec(rawCodec{}), grpc.UnknownServiceHandler(handleRaw))
+		g.srv = grpc.NewServer(grpc.ForceServerCodec(rawCodec{}), grpc.UnknownServiceHandler(g.handleRaw))
 	} else if grpcServerFactory == nil {
 		return fmt.Errorf("no gRPC server factory registered")
 	} else {
@@ -170,7 +171,7 @@ func (rawCodec) Unmarshal(data []byte, v any) error {
 	return nil
 }
 
-func handleRaw(_ any, stream grpc.ServerStream) error {
+func (g *Grpc) handleRaw(_ any, stream grpc.ServerStream) error {
 	var body []byte
 	if err := stream.RecvMsg(&body); err != nil {
 		return err
@@ -196,6 +197,10 @@ func handleRaw(_ any, stream grpc.ServerStream) error {
 		"method": method, "metadata": meta, "body": string(body),
 	})
 	if err != nil {
+		g.logger.LogAttrs(stream.Context(), slog.LevelError, "PHP worker failed", slog.Any("error", err))
+		if errors.Is(err, frankenphp.ErrNotRunning) {
+			return status.Error(codes.Unavailable, "PHP worker unavailable")
+		}
 		return status.Error(codes.Internal, "PHP worker failed")
 	}
 	result, ok := response.(frankenphp.AssociativeArray[any])

@@ -1,18 +1,25 @@
 package grpc
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/dunglas/frankenphp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -81,5 +88,50 @@ func TestInvalidMinThreads(t *testing.T) {
 	err := g.UnmarshalCaddyfile(caddyfile.NewTestDispenser("grpc {\n min_threads nope\n}"))
 	if err == nil || !strings.Contains(err.Error(), "nope") {
 		t.Fatalf("expected error naming the invalid value, got %v", err)
+	}
+}
+
+type failingWorkers struct{ err error }
+
+func (f failingWorkers) SendRequest(http.ResponseWriter, *http.Request) error { return f.err }
+func (f failingWorkers) SendMessage(context.Context, any, http.ResponseWriter) (any, error) {
+	return nil, f.err
+}
+func (f failingWorkers) NumThreads() int { return 0 }
+
+type requestStream struct {
+	grpc.ServerStream
+	received bool
+}
+
+func (s *requestStream) Context() context.Context { return context.Background() }
+func (s *requestStream) RecvMsg(any) error {
+	if s.received {
+		return io.EOF
+	}
+	s.received = true
+	return nil
+}
+
+func TestRawWorkerError(t *testing.T) {
+	original := w
+	t.Cleanup(func() { w = original })
+	for _, tc := range []struct {
+		name string
+		err  error
+		code codes.Code
+	}{
+		{"shutdown", fmt.Errorf("wrapped: %w", frankenphp.ErrNotRunning), codes.Unavailable},
+		{"other", errors.New("worker broke"), codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w = failingWorkers{tc.err}
+			var logs bytes.Buffer
+			g := &Grpc{logger: slog.New(slog.NewTextHandler(&logs, nil))}
+			err := g.handleRaw(nil, &requestStream{})
+			if status.Code(err) != tc.code || !strings.Contains(logs.String(), tc.err.Error()) {
+				t.Fatalf("code = %v, logs = %q", status.Code(err), logs.String())
+			}
+		})
 	}
 }
