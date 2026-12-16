@@ -11,12 +11,12 @@ use Spike\Message;
 $calls = 0;
 $handler = static function (array $request) use (&$calls): array {
     ++$calls;
-    $message = new Message();
-    $message->mergeFromString($request['body']);
-
     if ($request['method'] !== '/spike.Echo/Call') {
         return ['error' => ['code' => 12, 'message' => 'unknown method']];
     }
+    $message = new Message();
+    $message->mergeFromString($request['body']);
+
     if ($message->getTitle() === 'throw') {
         throw new RuntimeException('spike exception');
     }
