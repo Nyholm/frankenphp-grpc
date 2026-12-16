@@ -3,6 +3,7 @@ package grpc
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"runtime"
@@ -14,7 +15,12 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/dunglas/frankenphp"
 	caddyFrankenPHP "github.com/dunglas/frankenphp/caddy"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 var w frankenphp.Workers
@@ -38,6 +44,7 @@ type Grpc struct {
 	Address        string `json:"address,omitempty"`
 	NumThreads     int    `json:"num_threads,omitempty"`
 	WorkerFileName string `json:"worker_file_name,omitempty"`
+	Raw            bool   `json:"raw,omitempty"`
 
 	ctx    caddy.Context
 	logger *slog.Logger
@@ -86,11 +93,14 @@ func (g Grpc) Start() error {
 
 	ln := lnAny.(net.Listener)
 
-	if grpcServerFactory == nil {
+	if g.Raw {
+		g.srv = grpc.NewServer(grpc.ForceServerCodec(rawCodec{}), grpc.UnknownServiceHandler(handleRaw))
+	} else if grpcServerFactory == nil {
 		return fmt.Errorf("no gRPC server factory registered")
+	} else {
+		g.srv = grpcServerFactory()
 	}
 
-	g.srv = grpcServerFactory()
 	go func() {
 		if err := g.srv.Serve(ln); err != nil {
 			g.logger.LogAttrs(g.ctx, slog.LevelError, "failed to start gRPC server", slog.Any("error", err))
@@ -114,8 +124,9 @@ func (g Grpc) Stop() error {
 func (g *Grpc) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for d.Next() {
 		for d.NextBlock(0) {
-			// when adding a new directive, also update the allowedDirectives error message
 			switch d.Val() {
+			case "raw":
+				g.Raw = true
 			case "address":
 				if !d.NextArg() {
 					return d.ArgErr()
@@ -145,6 +156,77 @@ func (g *Grpc) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	}
 
 	return nil
+}
+
+type rawCodec struct{}
+
+func (rawCodec) Name() string { return "proto" }
+func (rawCodec) Marshal(v any) ([]byte, error) {
+	return *v.(*[]byte), nil
+}
+func (rawCodec) Unmarshal(data []byte, v any) error {
+	*v.(*[]byte) = append([]byte(nil), data...)
+	return nil
+}
+
+func handleRaw(_ any, stream grpc.ServerStream) error {
+	var body []byte
+	if err := stream.RecvMsg(&body); err != nil {
+		return err
+	}
+	var extra []byte
+	if err := stream.RecvMsg(&extra); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return status.Error(codes.Unimplemented, "streaming is not supported")
+	}
+	method, _ := grpc.MethodFromServerStream(stream)
+	md, _ := metadata.FromIncomingContext(stream.Context())
+	meta := make(map[string]any, len(md))
+	for key, values := range md {
+		list := make([]any, len(values))
+		for i, value := range values {
+			list[i] = value
+		}
+		meta[key] = list
+	}
+	response, err := HandleRequest(stream.Context(), map[string]any{
+		"method": method, "metadata": meta, "body": string(body),
+	})
+	if err != nil {
+		return status.Error(codes.Internal, "PHP worker failed")
+	}
+	result, ok := response.(frankenphp.AssociativeArray[any])
+	if !ok {
+		return status.Error(codes.Internal, "invalid PHP response")
+	}
+	if rawError, found := result.Map["error"]; found {
+		failure, ok := rawError.(frankenphp.AssociativeArray[any])
+		if !ok {
+			return status.Error(codes.Internal, "invalid PHP error")
+		}
+		code, codeOK := failure.Map["code"].(int64)
+		message, messageOK := failure.Map["message"].(string)
+		if !codeOK || !messageOK || code < 1 || code > 16 {
+			return status.Error(codes.Internal, "invalid PHP error")
+		}
+		if rawStatus, found := failure.Map["status_bin"]; found {
+			encoded, ok := rawStatus.(string)
+			st := &statuspb.Status{}
+			if !ok || proto.Unmarshal([]byte(encoded), st) != nil || st.Code != int32(code) || st.Message != message {
+				return status.Error(codes.Internal, "invalid PHP status")
+			}
+			return status.FromProto(st).Err()
+		}
+		return status.Error(codes.Code(code), message)
+	}
+	encoded, ok := result.Map["body"].(string)
+	if !ok {
+		return status.Error(codes.Internal, "invalid PHP response")
+	}
+	body = []byte(encoded)
+	return stream.SendMsg(&body)
 }
 
 func parseGlobalOption(d *caddyfile.Dispenser, _ any) (any, error) {

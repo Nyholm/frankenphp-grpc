@@ -188,6 +188,26 @@ Your gRPC server should now be running on `localhost:50051`.
 
 We recommend using [gRPC UI](https://github.com/fullstorydev/grpcui) (a Postman-like GUI for gRPC) to test your server.
 
+### Raw protobuf spike
+
+The `raw` gRPC option sends unary calls to PHP without generated Go services:
+
+```caddyfile
+{
+    frankenphp
+    grpc {
+        worker /app/testdata/raw/worker.php
+        raw
+    }
+}
+```
+
+The worker receives `method`, `metadata` and `body`. The method includes the leading slash. Metadata keys are lowercase and each value is a list of strings. The body is a binary protobuf string. Return `['body' => $bytes]` or `['error' => ['code' => $code, 'message' => $message]]`. An error can also include `status_bin` with a serialized `google.rpc.Status` matching the code and message.
+
+Raw mode replaces the registered server factory. It does not support streaming or reflection. The caller must supply a proto or protoset. Configure transport security and authentication before exposing a service.
+
+Run `testdata/raw/check.sh` to build the image and exercise the Greeter and raw worker with grpcurl.
+
 ## Credits
 
 Created by [Kévin Dunglas](https://dunglas.dev) and sponsored by [Les-Tilleuls.coop](https://les-tilleuls.coop).
