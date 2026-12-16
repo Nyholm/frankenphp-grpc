@@ -26,7 +26,7 @@ import (
 var w frankenphp.Workers
 
 func init() {
-	caddy.RegisterModule(Grpc{})
+	caddy.RegisterModule(&Grpc{})
 	httpcaddyfile.RegisterGlobalOption("grpc", parseGlobalOption)
 }
 
@@ -80,7 +80,7 @@ func (g *Grpc) Provision(ctx caddy.Context) error {
 	return nil
 }
 
-func (g Grpc) Start() error {
+func (g *Grpc) Start() error {
 	address, err := caddy.ParseNetworkAddress(g.Address)
 	if err != nil {
 		return err
@@ -101,8 +101,9 @@ func (g Grpc) Start() error {
 		g.srv = grpcServerFactory()
 	}
 
+	srv := g.srv
 	go func() {
-		if err := g.srv.Serve(ln); err != nil {
+		if err := srv.Serve(ln); err != nil {
 			g.logger.LogAttrs(g.ctx, slog.LevelError, "failed to start gRPC server", slog.Any("error", err))
 		}
 	}()
@@ -112,7 +113,7 @@ func (g Grpc) Start() error {
 	return nil
 }
 
-func (g Grpc) Stop() error {
+func (g *Grpc) Stop() error {
 	if g.srv != nil {
 		g.srv.GracefulStop()
 		g.srv = nil
