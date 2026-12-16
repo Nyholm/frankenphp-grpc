@@ -9,6 +9,7 @@ import (
 	"net"
 	"runtime"
 	"strconv"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
@@ -25,6 +26,7 @@ import (
 )
 
 var w frankenphp.Workers
+var maxCallDuration time.Duration
 
 func init() {
 	caddy.RegisterModule(&Grpc{})
@@ -38,14 +40,38 @@ func RegisterGrpcServerFactory(f func() *grpc.Server) {
 }
 
 func HandleRequest(ctx context.Context, request any) (any, error) {
-	return w.SendMessage(ctx, request, nil)
+	if maxCallDuration > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, maxCallDuration)
+		defer cancel()
+	}
+	type result struct {
+		response any
+		err      error
+	}
+	done := make(chan result, 1)
+	worker := w
+	go func() {
+		response, err := worker.SendMessage(ctx, request, nil)
+		done <- result{response, err}
+	}()
+	select {
+	case result := <-done:
+		if result.err != nil && ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		return result.response, result.err
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 }
 
 type Grpc struct {
-	Address        string `json:"address,omitempty"`
-	NumThreads     int    `json:"num_threads,omitempty"`
-	WorkerFileName string `json:"worker_file_name,omitempty"`
-	Raw            bool   `json:"raw,omitempty"`
+	Address         string         `json:"address,omitempty"`
+	NumThreads      int            `json:"num_threads,omitempty"`
+	WorkerFileName  string         `json:"worker_file_name,omitempty"`
+	Raw             bool           `json:"raw,omitempty"`
+	MaxCallDuration caddy.Duration `json:"max_call_duration,omitempty"`
 
 	ctx    caddy.Context
 	logger *slog.Logger
@@ -61,6 +87,10 @@ func (Grpc) CaddyModule() caddy.ModuleInfo {
 }
 
 func (g *Grpc) Provision(ctx caddy.Context) error {
+	if g.MaxCallDuration < 0 {
+		return fmt.Errorf("max_call_duration must not be negative")
+	}
+	maxCallDuration = time.Duration(g.MaxCallDuration)
 	g.logger = ctx.Slogger()
 	g.ctx = ctx
 
@@ -157,6 +187,15 @@ func (g *Grpc) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.Errf("min_threads must be at least 1, got %q", d.Val())
 				}
 				g.NumThreads = t
+			case "max_call_duration":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				duration, err := time.ParseDuration(d.Val())
+				if err != nil || duration < 0 {
+					return d.Errf("invalid max_call_duration value %q: expected a non-negative Go duration", d.Val())
+				}
+				g.MaxCallDuration = caddy.Duration(duration)
 			default:
 				return d.Errf(`unrecognized subdirective "%s"`, d.Val())
 			}
@@ -211,6 +250,9 @@ func (g *Grpc) handleRaw(_ any, stream grpc.ServerStream) error {
 		"method": method, "metadata": meta, "body": string(body),
 	})
 	if err != nil {
+		if code := status.Code(err); code == codes.Canceled || code == codes.DeadlineExceeded {
+			return err
+		}
 		g.logger.LogAttrs(stream.Context(), slog.LevelError, "PHP worker failed", slog.String("method", method), slog.Any("error", err))
 		if errors.Is(err, frankenphp.ErrNotRunning) || errors.Is(err, frankenphp.ErrMaxWaitTimeExceeded) {
 			return status.Error(codes.Unavailable, "PHP worker unavailable")

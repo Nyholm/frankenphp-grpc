@@ -194,10 +194,13 @@ The `raw` gRPC option sends unary calls to PHP without generated Go services:
 
 ```caddyfile
 {
-    frankenphp
+    frankenphp {
+        php_ini max_execution_time 4
+    }
     grpc {
         worker /app/testdata/raw/worker.php
         raw
+        max_call_duration 3s
     }
 }
 ```
@@ -206,7 +209,8 @@ The worker receives `method`, `metadata` and `body`. The method includes the lea
 The metadata map also includes `:authority`, `user-agent` and `grpc-previous-rpc-attempts` when present, and `-bin` values arrive as raw bytes.
 An error can include `status_bin` with raw serialized `google.rpc.Status` bytes, not base64, whose code and message must match the envelope or the call becomes Internal.
 The Go-side failure log carries the method name.
-Client cancellation or a `grpc-timeout` deadline does not abort a PHP call already dispatched to a worker, and nothing bounds its runtime in raw mode yet.
+`max_call_duration` bounds the handler, client wait and `GracefulStop`; it defaults to 0 (unbounded).
+An abandoned call keeps its worker thread until PHP returns or its `max_execution_time` fires. Configure both limits together, with PHP's limit slightly higher, as above.
 
 Raw mode replaces the registered server factory. It does not support streaming or reflection. The caller must supply a proto or protoset. Configure transport security and authentication before exposing a service.
 

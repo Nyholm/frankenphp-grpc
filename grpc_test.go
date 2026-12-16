@@ -110,6 +110,105 @@ func TestInvalidMinThreads(t *testing.T) {
 	}
 }
 
+func TestMaxCallDurationConfig(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+		valid bool
+	}{{"0", 0, true}, {"3s", 3 * time.Second, true}, {"-1s", 0, false}, {"bad", 0, false}} {
+		t.Run(tc.value, func(t *testing.T) {
+			g := &Grpc{}
+			err := g.UnmarshalCaddyfile(caddyfile.NewTestDispenser("grpc {\n max_call_duration " + tc.value + "\n}"))
+			if tc.valid && (err != nil || time.Duration(g.MaxCallDuration) != tc.want) {
+				t.Fatalf("duration = %v, err = %v", g.MaxCallDuration, err)
+			}
+			if !tc.valid && (err == nil || !strings.Contains(err.Error(), tc.value)) {
+				t.Fatalf("expected error naming invalid value, got %v", err)
+			}
+		})
+	}
+}
+
+type blockingWorkers struct {
+	started  chan struct{}
+	release  chan struct{}
+	finished chan struct{}
+}
+
+func (f blockingWorkers) SendRequest(http.ResponseWriter, *http.Request) error { return nil }
+func (f blockingWorkers) SendMessage(context.Context, any, http.ResponseWriter) (any, error) {
+	close(f.started)
+	<-f.release
+	close(f.finished)
+	return "ok", nil
+}
+func (f blockingWorkers) NumThreads() int { return 1 }
+
+func TestHandleRequestBound(t *testing.T) {
+	original, duration := w, maxCallDuration
+	t.Cleanup(func() { w, maxCallDuration = original, duration })
+	for _, tc := range []struct {
+		name     string
+		duration time.Duration
+		cancel   bool
+		code     codes.Code
+	}{
+		{"deadline", 30 * time.Millisecond, false, codes.DeadlineExceeded},
+		{"cancel", 0, true, codes.Canceled},
+		{"unbounded", 0, false, codes.OK},
+		{"quick", time.Second, false, codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := blockingWorkers{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+			w, maxCallDuration = worker, tc.duration
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result := make(chan error, 1)
+			start := time.Now()
+			go func() {
+				value, err := HandleRequest(ctx, nil)
+				if err == nil && value != "ok" {
+					err = fmt.Errorf("unexpected response %v", value)
+				}
+				result <- err
+			}()
+			<-worker.started
+			if tc.cancel {
+				cancel()
+			}
+			if tc.name == "unbounded" {
+				select {
+				case err := <-result:
+					t.Fatalf("unbounded call returned early: %v", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			if tc.code == codes.OK {
+				close(worker.release)
+			}
+			select {
+			case err := <-result:
+				if status.Code(err) != tc.code {
+					t.Fatalf("got %v, want %v", err, tc.code)
+				}
+				if tc.name == "deadline" && time.Since(start) < tc.duration {
+					t.Fatal("deadline returned early")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("call did not return")
+			}
+			if tc.code != codes.OK {
+				close(worker.release)
+			}
+			select {
+			case <-worker.finished:
+			case <-time.After(time.Second):
+				t.Fatal("worker did not finish")
+			}
+		})
+	}
+}
+
 func TestRawCodecInvalidType(t *testing.T) {
 	codec := rawCodec{}
 	for _, value := range []any{"bad", (*[]byte)(nil)} {
@@ -149,6 +248,20 @@ func TestRawRejectsStreaming(t *testing.T) {
 	g := &Grpc{}
 	if err := g.handleRaw(nil, &requestStream{extra: true}); status.Code(err) != codes.Unimplemented {
 		t.Fatalf("got %v, want Unimplemented", err)
+	}
+}
+
+func TestRawWorkerDeadline(t *testing.T) {
+	original, duration := w, maxCallDuration
+	t.Cleanup(func() { w, maxCallDuration = original, duration })
+	worker := blockingWorkers{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	w, maxCallDuration = worker, 30*time.Millisecond
+	g := &Grpc{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	err := g.handleRaw(nil, &requestStream{})
+	close(worker.release)
+	<-worker.finished
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("got %v, want DeadlineExceeded", err)
 	}
 }
 
