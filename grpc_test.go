@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"reflect"
 	"runtime/pprof"
 	"strings"
 	"testing"
@@ -17,12 +18,15 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/dunglas/frankenphp"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -453,5 +457,112 @@ func TestRawNilWorkerResponse(t *testing.T) {
 	g := &Grpc{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	if err := g.handleRaw(nil, &requestStream{}); status.Code(err) != codes.Internal {
 		t.Fatalf("got %v, want Internal", err)
+	}
+}
+
+type replyWorkers struct{ response any }
+
+func (f replyWorkers) SendRequest(http.ResponseWriter, *http.Request) error { return nil }
+func (f replyWorkers) SendMessage(context.Context, any, http.ResponseWriter) (any, error) {
+	return f.response, nil
+}
+func (f replyWorkers) NumThreads() int { return 1 }
+
+func phpMap(m map[string]any) frankenphp.AssociativeArray[any] {
+	return frankenphp.AssociativeArray[any]{Map: m}
+}
+
+func TestRawResponseMetadata(t *testing.T) {
+	original := w
+	t.Cleanup(func() { w = original })
+	g := &Grpc{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	lis := bufconn.Listen(1024 * 1024)
+	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}), grpc.UnknownServiceHandler(g.handleRaw))
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+		return lis.Dial()
+	}), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.ForceCodec(rawCodec{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	callWorker := func(worker frankenphp.Workers) (metadata.MD, metadata.MD, error) {
+		w = worker
+		var header, trailer metadata.MD
+		var in, out []byte
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := conn.Invoke(ctx, "/test.Service/Call", &in, &out, grpc.Header(&header), grpc.Trailer(&trailer))
+		return header, trailer, err
+	}
+	call := func(reply any) (metadata.MD, metadata.MD, error) {
+		return callWorker(replyWorkers{reply})
+	}
+	for _, reply := range []any{
+		phpMap(map[string]any{"body": "ok"}),
+		phpMap(map[string]any{"body": "ok", "headers": []any{}, "trailers": []any{}}),
+	} {
+		if _, _, err := call(reply); err != nil {
+			t.Fatalf("empty metadata: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		err  error
+		code codes.Code
+	}{{errors.New("broken"), codes.Internal}, {frankenphp.ErrNotRunning, codes.Unavailable}} {
+		header, trailer, err := callWorker(failingWorkers{tc.err})
+		if status.Code(err) != tc.code || len(header.Get("x-header")) != 0 || len(trailer.Get("x-trailer")) != 0 {
+			t.Fatalf("worker error = %v, header = %v, trailer = %v", err, header, trailer)
+		}
+	}
+	statusBytes, err := proto.Marshal(&statuspb.Status{Code: int32(codes.InvalidArgument), Message: "bad", Details: []*anypb.Any{{TypeUrl: "test", Value: []byte{1}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		reply any
+		code  codes.Code
+	}{
+		{"success", phpMap(map[string]any{"body": "ok", "headers": phpMap(map[string]any{"x-header": []any{"one", "two"}, "x-bin": "\x00\xff"}), "trailers": phpMap(map[string]any{"x-trailer": "done", "x-bin": "\xff\x00"})}), codes.OK},
+		{"error", phpMap(map[string]any{"error": phpMap(map[string]any{"code": int64(3), "message": "bad", "status_bin": string(statusBytes)}), "headers": phpMap(map[string]any{"x-header": []any{"one", "two"}, "x-bin": "\x00\xff"}), "trailers": phpMap(map[string]any{"x-trailer": "done", "x-bin": "\xff\x00"})}), codes.InvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header, trailer, err := call(tc.reply)
+			if status.Code(err) != tc.code || !reflect.DeepEqual(header.Get("x-header"), []string{"one", "two"}) || !reflect.DeepEqual(header.Get("x-bin"), []string{"\x00\xff"}) || !reflect.DeepEqual(trailer.Get("x-trailer"), []string{"done"}) || !reflect.DeepEqual(trailer.Get("x-bin"), []string{"\xff\x00"}) {
+				t.Fatalf("error = %v, header = %v, trailer = %v", err, header, trailer)
+			}
+			if tc.code != codes.OK && !proto.Equal(status.Convert(err).Proto(), &statuspb.Status{Code: 3, Message: "bad", Details: []*anypb.Any{{TypeUrl: "test", Value: []byte{1}}}}) {
+				t.Fatalf("status details lost: %v", err)
+			}
+		})
+	}
+	for _, field := range []string{"headers", "trailers"} {
+		for _, tc := range []struct {
+			name  string
+			value any
+		}{
+			{"non-map", "bad"}, {"nonempty list", []any{"bad"}}, {"non-string", phpMap(map[string]any{"x": int64(1)})},
+			{"non-string list", phpMap(map[string]any{"x": []any{"ok", false}})},
+			{"uppercase", phpMap(map[string]any{"X": "ok"})}, {"pseudo", phpMap(map[string]any{":status": "ok"})},
+			{"bad key", phpMap(map[string]any{"bad key": "ok"})}, {"empty key", phpMap(map[string]any{"": "ok"})},
+			{"bad value", phpMap(map[string]any{"x": "\n"})},
+		} {
+			t.Run(field+"/"+tc.name, func(t *testing.T) {
+				_, _, err := call(phpMap(map[string]any{"body": "ok", field: tc.value}))
+				if status.Code(err) != codes.Internal || !strings.Contains(status.Convert(err).Message(), "invalid PHP "+field) {
+					t.Fatalf("got %v, want invalid PHP %s", err, field)
+				}
+			})
+		}
+		for _, key := range []string{"grpc-status", "grpc-message", "grpc-status-details-bin", "grpc-encoding", "grpc-accept-encoding", "grpc-timeout", "grpc-other", "content-type", "te", "user-agent", "content-length", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"} {
+			t.Run(field+"/"+key, func(t *testing.T) {
+				_, _, err := call(phpMap(map[string]any{"body": "ok", field: phpMap(map[string]any{key: "x"})}))
+				if status.Code(err) != codes.Internal || !strings.Contains(status.Convert(err).Message(), key) {
+					t.Fatalf("got %v, want rejection of %s", err, key)
+				}
+			})
+		}
 	}
 }
