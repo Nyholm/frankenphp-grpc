@@ -322,6 +322,7 @@ func (g *Grpc) handleRaw(_ any, stream grpc.ServerStream) error {
 		if value, found := result.Map[field.name]; found {
 			*field.md, err = rawMetadata(value, field.name)
 			if err != nil {
+				g.logger.LogAttrs(stream.Context(), slog.LevelError, "invalid PHP response metadata", slog.String("method", method), slog.String("field", field.name))
 				return err
 			}
 		}
